@@ -32,11 +32,15 @@ use [zentinel-agent-zentinelsec](https://github.com/zentinelproxy/zentinel-agent
 (pure Rust) or [zentinel-agent-modsec](https://github.com/zentinelproxy/zentinel-agent-modsec)
 (C libmodsecurity) instead.
 
-> **Known limitation:** release 0.3.0 (which `zentinel bundle install waf`
-> still installs) is an old pre-rename build that does not speak the current
-> agent protocol: the proxy's handshake fails with `Invalid message format`
-> and every request gets a 503. 0.4.0 fixes this; until it is released and the
-> bundle points at it, build from source.
+> **Fixed in earlier releases:**
+>
+> - Up to 0.4.1, header values and request bodies were matched only as sent,
+>   so an encoded payload in a form body or a header (`id=1%27%20OR...`)
+>   scored nothing while the same payload in the query string was blocked.
+>   Fixed in 0.5.0 (#11).
+> - Release 0.3.0 is an old pre-rename build that does not speak the current
+>   agent protocol: the proxy's handshake fails with `Invalid message format`
+>   and every request gets a 503. Fixed in 0.4.0.
 
 ## Quick start
 
