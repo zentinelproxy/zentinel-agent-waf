@@ -6,7 +6,6 @@ use super::compiled::CompiledOpenApiSchema;
 use super::parser;
 use crate::api::schema::{RequestContext, SchemaSource, SchemaViolation, SchemaViolationType};
 use anyhow::Result;
-use std::collections::HashMap;
 
 /// OpenAPI validator
 pub struct OpenApiValidator {
@@ -231,6 +230,7 @@ impl OpenApiValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn create_test_validator() -> OpenApiValidator {
         let yaml = r#"

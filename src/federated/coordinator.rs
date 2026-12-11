@@ -79,7 +79,7 @@ impl FederatedCoordinator {
                 .map_err(|e| FederatedError::NetworkError(e.to_string()))?;
 
             let response = client
-                .post(&format!("{}/gradients", self.url))
+                .post(format!("{}/gradients", self.url))
                 .header("X-Node-ID", &self.node_id)
                 .header(
                     "Authorization",
@@ -113,8 +113,12 @@ impl FederatedCoordinator {
             "Fetching global model from coordinator"
         );
 
-        // In a real implementation, this would make an HTTP request
-        // For now, we return None to indicate no update available
+        // Without the network feature the node runs offline: no updates.
+        #[cfg(not(feature = "federated-network"))]
+        {
+            Ok(None)
+        }
+
         #[cfg(feature = "federated-network")]
         {
             let client = reqwest::Client::builder()
@@ -123,7 +127,7 @@ impl FederatedCoordinator {
                 .map_err(|e| FederatedError::NetworkError(e.to_string()))?;
 
             let response = client
-                .get(&format!("{}/model", self.url))
+                .get(format!("{}/model", self.url))
                 .header("X-Node-ID", &self.node_id)
                 .header("X-Current-Version", current_version.to_string())
                 .header(
@@ -150,11 +154,8 @@ impl FederatedCoordinator {
                 .await
                 .map_err(|e| FederatedError::CoordinatorError(e.to_string()))?;
 
-            return Ok(Some(model));
+            Ok(Some(model))
         }
-
-        // Offline mode - no updates
-        Ok(None)
     }
 
     /// Register this node with the coordinator
@@ -234,6 +235,7 @@ mod tests {
         assert!(coord.register().await.is_ok());
     }
 
+    #[cfg(not(feature = "federated-network"))]
     #[tokio::test]
     async fn test_fetch_model_offline() {
         let coord =
@@ -242,5 +244,55 @@ mod tests {
         let result = coord.fetch_model(0).await;
         assert!(result.is_ok());
         assert!(result.unwrap().is_none()); // No model in offline mode
+    }
+
+    /// Serves one canned HTTP response on a local port and returns its URL.
+    #[cfg(feature = "federated-network")]
+    async fn serve_once(status_line: &'static str, body: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.ok();
+        });
+        format!("http://{addr}")
+    }
+
+    #[cfg(feature = "federated-network")]
+    #[tokio::test]
+    async fn test_fetch_model_parses_global_model() {
+        let body = serde_json::json!({
+            "weights": [0.5, -1.0],
+            "version": 7,
+            "participants": 12,
+            "architecture": "linear"
+        })
+        .to_string();
+        let url = serve_once("HTTP/1.1 200 OK", body).await;
+        let coord = FederatedCoordinator::new(url, "test-node".to_string());
+
+        let model = coord.fetch_model(3).await.unwrap().expect("a model");
+        assert_eq!(model.version, 7);
+        assert_eq!(model.participants, 12);
+        assert_eq!(model.weights, vec![0.5, -1.0]);
+        assert_eq!(model.architecture, "linear");
+    }
+
+    #[cfg(feature = "federated-network")]
+    #[tokio::test]
+    async fn test_fetch_model_not_modified() {
+        let url = serve_once("HTTP/1.1 304 Not Modified", String::new()).await;
+        let coord = FederatedCoordinator::new(url, "test-node".to_string());
+
+        assert!(coord.fetch_model(7).await.unwrap().is_none());
     }
 }

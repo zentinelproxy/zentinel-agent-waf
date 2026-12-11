@@ -8,6 +8,3 @@ mod validator;
 
 pub use compiled::{CompiledOpenApiSchema, PathOperation, PathTree};
 pub use validator::OpenApiValidator;
-
-use super::{RequestContext, SchemaSource, SchemaViolation};
-use anyhow::Result;

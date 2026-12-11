@@ -64,10 +64,7 @@ impl PathTree {
             }
         } else {
             // Static segment
-            let child = self
-                .children
-                .entry(segment.to_string())
-                .or_insert_with(PathTree::new);
+            let child = self.children.entry(segment.to_string()).or_default();
             child.insert_segments(remaining, operations);
         }
     }

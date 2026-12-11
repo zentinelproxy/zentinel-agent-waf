@@ -24,15 +24,33 @@ pub struct SchemaViolation {
 
 impl SchemaViolation {
     /// Convert schema violation to WAF detection
+    ///
+    /// `Detection` has no free-text field, so the human-readable message is
+    /// logged here, and the violation is tagged so rule exclusions can select
+    /// it with `@schema-validation`, `@openapi`/`@graphql` or the violation's
+    /// config key (e.g. `@unknown-path`).
     pub fn into_detection(self) -> Detection {
+        let rule_id = self.violation_type.rule_id();
+        tracing::debug!(
+            rule_id,
+            location = %self.location,
+            schema_path = %self.schema_path,
+            expected = %self.expected,
+            message = %self.message,
+            "Schema violation"
+        );
         Detection {
-            rule_id: self.violation_type.rule_id(),
+            rule_id,
             rule_name: self.violation_type.rule_name().to_string(),
             attack_type: self.violation_type.attack_type(),
             matched_value: self.actual.chars().take(100).collect(),
             location: self.location,
             base_score: self.violation_type.base_score(),
-            message: Some(self.message),
+            tags: vec![
+                "schema-validation".to_string(),
+                self.violation_type.schema_kind().to_string(),
+                self.violation_type.config_key().to_string(),
+            ],
         }
     }
 }
@@ -162,6 +180,15 @@ impl SchemaViolationType {
         }
     }
 
+    /// Schema kind this violation type belongs to ("openapi" or "graphql")
+    pub fn schema_kind(&self) -> &'static str {
+        if self.rule_id() < 98350 {
+            "openapi"
+        } else {
+            "graphql"
+        }
+    }
+
     /// Get string key for enforcement config overrides
     pub fn config_key(&self) -> &'static str {
         match self {
@@ -214,5 +241,20 @@ mod tests {
         let detection = violation.into_detection();
         assert_eq!(detection.rule_id, 98300);
         assert_eq!(detection.base_score, 6);
+        assert_eq!(detection.matched_value, "/unknown/path");
+        assert_eq!(detection.location, "path");
+        assert_eq!(
+            detection.tags,
+            vec!["schema-validation", "openapi", "unknown-path"]
+        );
+    }
+
+    #[test]
+    fn test_schema_kind() {
+        assert_eq!(
+            SchemaViolationType::InvalidResponseBody.schema_kind(),
+            "openapi"
+        );
+        assert_eq!(SchemaViolationType::UnknownType.schema_kind(), "graphql");
     }
 }

@@ -78,13 +78,22 @@ clap = { version = "4.5", features = ["derive", "env"] }
 default = []
 ml-onnx = ["tract-onnx"]
 federated-network = ["reqwest"]
-schema-validation = ["openapiv3", "graphql-parser", "jsonschema", "url", "serde_yaml"]
+# reqwest (blocking client) fetches schemas given as URLs
+schema-validation = [
+    "openapiv3",
+    "graphql-parser",
+    "jsonschema",
+    "url",
+    "serde_yaml",
+    "reqwest",
+    "reqwest/blocking",
+]
 
 [dev-dependencies]
 tempfile = "3.12"
 criterion = { version = "0.5", features = ["html_reports"] }
 
-# Optional: HTTP client for federated learning
+# Optional: HTTP client for federated learning and schema URLs
 [dependencies.reqwest]
 version = "0.11"
 features = ["json"]
