@@ -145,7 +145,7 @@ impl GraphQLSchemaValidator {
                 }
                 (root, s.name.as_deref().unwrap_or("subscription"))
             }
-            OperationDefinition::SelectionSet(ss) => {
+            OperationDefinition::SelectionSet(_) => {
                 // Anonymous query
                 (self.schema.query_root(), "query")
             }

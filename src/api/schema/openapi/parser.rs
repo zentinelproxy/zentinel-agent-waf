@@ -47,13 +47,13 @@ fn compile_spec(spec: OpenAPI, source: SchemaSource) -> Result<CompiledOpenApiSc
     let mut schemas = HashMap::new();
 
     // Extract version and title
-    let version = Some(spec.openapi.clone());
-    let title = Some(spec.info.title.clone());
+    let version = spec.openapi.clone();
+    let title = spec.info.title.clone();
 
     // Process paths
     for (path_template, path_item) in &spec.paths.paths {
         let path_item = resolve_path_item(path_item, &spec)?;
-        let operations = extract_operations(&path_item, &spec)?;
+        let operations = extract_operations(path_item, &spec)?;
 
         if !operations.is_empty() {
             path_tree.insert(path_template, operations);
@@ -72,8 +72,8 @@ fn compile_spec(spec: OpenAPI, source: SchemaSource) -> Result<CompiledOpenApiSc
     }
 
     let metadata = SchemaMetadata::new(SchemaType::OpenApi, source)
-        .with_version(version.unwrap_or_default())
-        .with_title(title.unwrap_or_default());
+        .with_version(version)
+        .with_title(title);
 
     Ok(CompiledOpenApiSchema {
         path_tree,
@@ -223,7 +223,7 @@ fn extract_param_type(format: &openapiv3::ParameterSchemaOrContent) -> Option<St
                         openapiv3::Type::String(_) => Some("string".to_string()),
                         openapiv3::Type::Number(_) => Some("number".to_string()),
                         openapiv3::Type::Integer(_) => Some("integer".to_string()),
-                        openapiv3::Type::Boolean {} => Some("boolean".to_string()),
+                        openapiv3::Type::Boolean(_) => Some("boolean".to_string()),
                         openapiv3::Type::Array(_) => Some("array".to_string()),
                         openapiv3::Type::Object(_) => Some("object".to_string()),
                     },

@@ -78,6 +78,50 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: cargo test --workspace
 
+  # Optional cargo features are not part of the default build, so the jobs
+  # above never compile them. Check, lint and test each one on its own and all
+  # together so they cannot silently stop compiling again.
+  features:
+    name: Features (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ml-onnx
+            flags: --features ml-onnx
+          - name: federated-network
+            flags: --features federated-network
+          - name: schema-validation
+            flags: --features schema-validation
+          - name: all-features
+            flags: --all-features
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+      - uses: actions/cache@v5
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-features-${{ matrix.name }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-features-${{ matrix.name }}-
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: cargo clippy --workspace --all-targets --locked ${{ matrix.flags }} -- -D warnings
+      - run: cargo test --workspace --locked ${{ matrix.flags }}
+
   # Runs the release binary behind a real Zentinel and checks the v2
   # handshake, an allowed request and blocked attacks. Same script as the
   # release workflow, so a change that would break a release fails here first.

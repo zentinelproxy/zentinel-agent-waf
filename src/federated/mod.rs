@@ -13,6 +13,7 @@ pub use gradients::{GradientUpdate, ModelGradients};
 pub use privacy::{DifferentialPrivacy, PrivacyBudget};
 
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
@@ -467,7 +468,7 @@ impl FederatedLearning {
 }
 
 /// Global model from coordinator
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalModel {
     pub weights: Vec<f32>,
     pub version: u64,

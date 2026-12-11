@@ -8,6 +8,3 @@ mod validator;
 
 pub use compiled::CompiledGraphQLSchema;
 pub use validator::GraphQLSchemaValidator;
-
-use super::{RequestContext, SchemaSource, SchemaViolation};
-use anyhow::Result;
