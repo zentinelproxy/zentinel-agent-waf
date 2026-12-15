@@ -56,8 +56,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use zentinel_agent_protocol::{
-    AgentResponse, AuditMetadata, EventType, HeaderOp, RequestBodyChunkEvent, RequestHeadersEvent,
-    ResponseBodyChunkEvent, ResponseHeadersEvent, WebSocketFrameEvent,
+    AgentResponse, AuditMetadata, EventType, HeaderOp, RequestBodyChunkEvent, RequestCompleteEvent,
+    RequestHeadersEvent, ResponseBodyChunkEvent, ResponseHeadersEvent, WebSocketFrameEvent,
 };
 
 use zentinel_agent_protocol::v2::{
@@ -1329,11 +1329,66 @@ impl AgentHandlerV2 for WafAgent {
             })
         }
     }
+
+    /// Release the state of a request that has finished.
+    ///
+    /// A request body, a response body, a WebSocket message or a login
+    /// waiting for its response status normally gives up its entry when its
+    /// last chunk, last frame or response arrives. One that never gets there
+    /// (a client or upstream that goes away in the middle of a body, a
+    /// WebSocket connection that closes between the fragments of a message,
+    /// a login request that another agent refused, so that it has no
+    /// response) would keep its entry until the agent stops, so this is
+    /// where it is released. The proxy sends the
+    /// event at the end of every request to each agent that took part,
+    /// whatever its `events` list says (Zentinel 26.11_3 and later), and
+    /// WebSocket frames carry the correlation ID of the upgrade request, so
+    /// the event at the end of the connection releases its fragments too.
+    async fn on_request_complete(&self, event: RequestCompleteEvent) -> AgentResponse {
+        let id = &event.correlation_id;
+
+        let request_body = self.pending_request_bodies.write().await.remove(id);
+        let response_body = self.pending_response_bodies.write().await.remove(id);
+        let websocket_messages = {
+            let mut messages = self.pending_websocket_messages.write().await;
+            let mut removed = 0;
+            // Nearly every request has none; skip the key allocations then.
+            if !messages.is_empty() {
+                for client_to_server in [true, false] {
+                    let key = WebSocketKey {
+                        correlation_id: id.clone(),
+                        client_to_server,
+                    };
+                    removed += usize::from(messages.remove(&key).is_some());
+                }
+            }
+            removed
+        };
+        let login = self.pending_logins.write().await.remove(id);
+
+        if request_body.is_some()
+            || response_body.is_some()
+            || websocket_messages > 0
+            || login.is_some()
+        {
+            debug!(
+                correlation_id = %id,
+                request_body = request_body.is_some(),
+                response_body = response_body.is_some(),
+                websocket_messages = websocket_messages,
+                login = login.is_some(),
+                "Released state of a request that ended before it completed"
+            );
+        }
+
+        AgentResponse::default_allow()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zentinel_agent_protocol::Decision;
 
     /// A login waits for its response and is released by it, so tracking
     /// outcomes costs memory per login in flight, not per login ever seen.
@@ -1439,5 +1494,377 @@ mod tests {
             // The actual decision depends on rule scores
             println!("Decision: {:?}", decision.is_block());
         }
+    }
+
+    // ---- The state of a request is released when the proxy reports it complete ----
+
+    fn metadata(correlation_id: &str) -> zentinel_agent_protocol::RequestMetadata {
+        zentinel_agent_protocol::RequestMetadata {
+            correlation_id: correlation_id.to_string(),
+            request_id: format!("req-{correlation_id}"),
+            client_ip: "192.0.2.1".to_string(),
+            client_port: 40000,
+            server_name: None,
+            protocol: "HTTP/1.1".to_string(),
+            tls_version: None,
+            tls_cipher: None,
+            route_id: None,
+            upstream_id: None,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            traceparent: None,
+        }
+    }
+
+    fn headers_event(correlation_id: &str, method: &str, uri: &str) -> RequestHeadersEvent {
+        RequestHeadersEvent {
+            metadata: metadata(correlation_id),
+            method: method.to_string(),
+            uri: uri.to_string(),
+            headers: HashMap::new(),
+        }
+    }
+
+    fn request_chunk(correlation_id: &str, is_last: bool, body: &str) -> RequestBodyChunkEvent {
+        RequestBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(body),
+            is_last,
+            total_size: None,
+            chunk_index: 0,
+            bytes_received: body.len(),
+        }
+    }
+
+    fn response_chunk(correlation_id: &str, is_last: bool, body: &str) -> ResponseBodyChunkEvent {
+        ResponseBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(body),
+            is_last,
+            total_size: None,
+            chunk_index: 0,
+            bytes_sent: body.len(),
+        }
+    }
+
+    fn websocket_frame(
+        correlation_id: &str,
+        client_to_server: bool,
+        fin: bool,
+        text: &str,
+    ) -> WebSocketFrameEvent {
+        WebSocketFrameEvent {
+            correlation_id: correlation_id.to_string(),
+            opcode: "text".to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(text),
+            client_to_server,
+            frame_index: 0,
+            fin,
+            route_id: None,
+            client_ip: "192.0.2.1".to_string(),
+        }
+    }
+
+    fn complete_event(correlation_id: &str) -> RequestCompleteEvent {
+        RequestCompleteEvent {
+            correlation_id: correlation_id.to_string(),
+            status: 200,
+            duration_ms: 5,
+            request_body_size: 0,
+            response_body_size: 0,
+            upstream_attempts: 1,
+            upstream: None,
+            from_cache: false,
+            error: None,
+        }
+    }
+
+    /// An agent with every feature that keeps state on: response bodies,
+    /// WebSocket frames and credential protection.
+    fn agent_that_keeps_state() -> WafAgent {
+        let mut config = WafConfig {
+            response_inspection_enabled: true,
+            ..Default::default()
+        };
+        config.websocket.enabled = true;
+        config.credential_protection.enabled = true;
+        WafAgent::new(config).unwrap()
+    }
+
+    /// How many entries the agent holds, per map.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Held {
+        request_bodies: usize,
+        response_bodies: usize,
+        websocket_messages: usize,
+        logins: usize,
+    }
+
+    const NOTHING_HELD: Held = Held {
+        request_bodies: 0,
+        response_bodies: 0,
+        websocket_messages: 0,
+        logins: 0,
+    };
+
+    async fn held(agent: &WafAgent) -> Held {
+        Held {
+            request_bodies: agent.pending_request_bodies.read().await.len(),
+            response_bodies: agent.pending_response_bodies.read().await.len(),
+            websocket_messages: agent.pending_websocket_messages.read().await.len(),
+            logins: agent.pending_logins.read().await.len(),
+        }
+    }
+
+    /// Leaves one entry of every kind for the request, as a request does
+    /// that is still in the middle of its bodies and its WebSocket messages:
+    /// a login waiting for its response, half a request body, half a
+    /// response body, and half a message in each direction.
+    async fn leave_one_of_each(agent: &WafAgent, id: &str) {
+        agent
+            .on_request_headers(headers_event(id, "POST", "/login"))
+            .await;
+        agent
+            .on_request_body_chunk(request_chunk(id, false, "first half of a body"))
+            .await;
+        agent
+            .on_response_body_chunk(response_chunk(id, false, "first half of a body"))
+            .await;
+        agent
+            .on_websocket_frame(websocket_frame(id, true, false, "first half of a message"))
+            .await;
+        agent
+            .on_websocket_frame(websocket_frame(id, false, false, "first half of a message"))
+            .await;
+    }
+
+    const ONE_OF_EACH: Held = Held {
+        request_bodies: 1,
+        response_bodies: 1,
+        websocket_messages: 2,
+        logins: 1,
+    };
+
+    /// A client that goes away in the middle of its body never sends the
+    /// last chunk.
+    #[tokio::test]
+    async fn request_cut_off_mid_body_is_released_on_complete() {
+        let agent = agent_that_keeps_state();
+
+        agent
+            .on_request_headers(headers_event("cut-off", "POST", "/upload"))
+            .await;
+        agent
+            .on_request_body_chunk(request_chunk("cut-off", false, "first half of a body"))
+            .await;
+        assert_eq!(held(&agent).await.request_bodies, 1);
+
+        let response = agent.on_request_complete(complete_event("cut-off")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    /// The same, with streaming inspection on, which keeps another kind of
+    /// state in the same map.
+    #[tokio::test]
+    async fn streaming_request_cut_off_mid_body_is_released_on_complete() {
+        let mut config = WafConfig::default();
+        config.streaming.enabled = true;
+        let agent = WafAgent::new(config).unwrap();
+
+        agent
+            .on_request_body_chunk(request_chunk("cut-off", false, "first half of a body"))
+            .await;
+        assert_eq!(held(&agent).await.request_bodies, 1);
+
+        agent.on_request_complete(complete_event("cut-off")).await;
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    /// An upstream that goes away in the middle of its response, or a client
+    /// that does, never gets the last response chunk to the agent.
+    #[tokio::test]
+    async fn response_cut_off_mid_body_is_released_on_complete() {
+        let agent = agent_that_keeps_state();
+
+        agent
+            .on_response_body_chunk(response_chunk("cut-off", false, "first half of a body"))
+            .await;
+        assert_eq!(held(&agent).await.response_bodies, 1);
+
+        let response = agent.on_request_complete(complete_event("cut-off")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    /// A WebSocket connection keeps its correlation ID for its whole life
+    /// and the proxy reports it complete when the connection closes, so a
+    /// message cut off by the close is released then.
+    #[tokio::test]
+    async fn websocket_fragments_are_released_on_complete() {
+        let agent = agent_that_keeps_state();
+
+        agent
+            .on_websocket_frame(websocket_frame("socket", true, false, "first half"))
+            .await;
+        agent
+            .on_websocket_frame(websocket_frame("socket", false, false, "first half"))
+            .await;
+        agent
+            .on_websocket_frame(websocket_frame("other-socket", true, false, "first half"))
+            .await;
+        assert_eq!(held(&agent).await.websocket_messages, 3);
+
+        agent.on_request_complete(complete_event("socket")).await;
+        assert_eq!(held(&agent).await.websocket_messages, 1);
+
+        agent
+            .on_request_complete(complete_event("other-socket"))
+            .await;
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    /// A login waits for its response status. When the response never comes
+    /// (another agent refused the request, or the client left), the request
+    /// complete event releases it.
+    #[tokio::test]
+    async fn login_without_a_response_is_released_on_complete() {
+        let agent = agent_that_keeps_state();
+
+        agent
+            .on_request_headers(headers_event("login", "POST", "/login"))
+            .await;
+        assert_eq!(held(&agent).await.logins, 1);
+
+        agent.on_request_complete(complete_event("login")).await;
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    /// Every kind of entry of the request goes, and the entries of other
+    /// requests stay.
+    #[tokio::test]
+    async fn complete_releases_every_entry_of_its_request_and_no_other() {
+        let agent = agent_that_keeps_state();
+        leave_one_of_each(&agent, "done").await;
+        leave_one_of_each(&agent, "still-running").await;
+        assert_eq!(
+            held(&agent).await,
+            Held {
+                request_bodies: 2,
+                response_bodies: 2,
+                websocket_messages: 4,
+                logins: 2,
+            }
+        );
+
+        agent.on_request_complete(complete_event("done")).await;
+        assert_eq!(held(&agent).await, ONE_OF_EACH);
+        assert!(agent
+            .pending_request_bodies
+            .read()
+            .await
+            .contains_key("still-running"));
+        assert!(agent
+            .pending_response_bodies
+            .read()
+            .await
+            .contains_key("still-running"));
+        assert!(agent
+            .pending_logins
+            .read()
+            .await
+            .contains_key("still-running"));
+
+        agent
+            .on_request_complete(complete_event("still-running"))
+            .await;
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    /// A request whose bodies and response arrived whole has given up its
+    /// entries already, so the event that follows has nothing to remove and
+    /// changes no count.
+    #[tokio::test]
+    async fn complete_after_the_last_chunk_changes_nothing() {
+        let agent = agent_that_keeps_state();
+
+        agent
+            .on_request_headers(headers_event("whole", "POST", "/login"))
+            .await;
+        agent
+            .on_request_body_chunk(request_chunk("whole", true, "name=alice"))
+            .await;
+        agent
+            .on_response_body_chunk(response_chunk("whole", true, "welcome"))
+            .await;
+        agent
+            .on_response_headers(ResponseHeadersEvent {
+                correlation_id: "whole".to_string(),
+                status: 200,
+                headers: HashMap::new(),
+            })
+            .await;
+        agent
+            .on_websocket_frame(websocket_frame("whole", true, true, "a whole message"))
+            .await;
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+        let requests = agent.metrics.requests_total.load(Ordering::Relaxed);
+        let blocks = agent.metrics.blocks_total.load(Ordering::Relaxed);
+
+        let response = agent.on_request_complete(complete_event("whole")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+        assert_eq!(
+            agent.metrics.requests_total.load(Ordering::Relaxed),
+            requests
+        );
+        assert_eq!(agent.metrics.blocks_total.load(Ordering::Relaxed), blocks);
+    }
+
+    /// The proxy sends the event to every agent of the route, including for
+    /// a request this agent never saw; a second event for the same request
+    /// comes to the same. Neither touches other requests.
+    #[tokio::test]
+    async fn complete_for_an_unknown_request_changes_nothing() {
+        let agent = agent_that_keeps_state();
+
+        let response = agent.on_request_complete(complete_event("unknown")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+
+        leave_one_of_each(&agent, "other").await;
+        agent.on_request_complete(complete_event("unknown")).await;
+        assert_eq!(held(&agent).await, ONE_OF_EACH);
+
+        agent.on_request_complete(complete_event("other")).await;
+        agent.on_request_complete(complete_event("other")).await;
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    /// A correlation ID that comes back after the request completed is a new
+    /// request: it starts from an empty buffer, not from what the first one
+    /// left.
+    #[tokio::test]
+    async fn correlation_id_starts_empty_after_complete() {
+        let agent = agent_that_keeps_state();
+        let refused = "<script>alert(document.cookie)</script>";
+
+        // Control: this text, sent whole, is refused.
+        let response = agent
+            .on_request_body_chunk(request_chunk("control", true, refused))
+            .await;
+        assert!(matches!(response.decision, Decision::Block { .. }));
+
+        // The first request is cut off after that text.
+        agent
+            .on_request_body_chunk(request_chunk("again", false, refused))
+            .await;
+        agent.on_request_complete(complete_event("again")).await;
+
+        // The second request is a harmless body under the same ID.
+        let response = agent
+            .on_request_body_chunk(request_chunk("again", true, "name=alice"))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, NOTHING_HELD);
     }
 }
