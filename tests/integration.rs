@@ -704,8 +704,14 @@ async fn test_body_exceeds_max_size_skips_inspection() {
         .await
         .expect("Failed to send body event");
 
-    // Should allow because body exceeds max size (skip inspection)
+    // Should allow because body exceeds max size (skip inspection), and say so
     assert!(is_allow(&response.decision), "Expected Allow decision");
+    assert!(
+        response.audit.tags.iter().any(|t| t == "body-too-large"),
+        "tags: {:?}",
+        response.audit.tags
+    );
+    assert_eq!(response.audit.reason_codes, vec!["BODY_TOO_LARGE"]);
 }
 
 // ============================================================================
