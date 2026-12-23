@@ -165,7 +165,7 @@ and, from Zentinel releases that include zentinelproxy/zentinel#603, with a
 | `--block-mode` | `WAF_BLOCK_MODE` | `true` | Block at the threshold; `false` is detect-only |
 | `--exclude-paths` | `WAF_EXCLUDE_PATHS` | none | Comma-separated path prefixes that skip inspection |
 | `--body-inspection` | `WAF_BODY_INSPECTION` | `true` | Inspect request bodies |
-| `--max-body-size` | `WAF_MAX_BODY_SIZE` | `1048576` | Largest body inspected, in bytes |
+| `--max-body-size` | `WAF_MAX_BODY_SIZE` | `1048576` | Largest body inspected as a whole, in bytes (see [Bodies over the limit](#bodies-over-the-limit)) |
 | `--response-inspection` | `WAF_RESPONSE_INSPECTION` | `false` | Scan response bodies (detect only, never blocks) |
 | `--websocket-inspection` | `WAF_WEBSOCKET_INSPECTION` | `false` | Scan WebSocket frames (add the `websocket_frame` event on the proxy side) |
 | `--websocket-text-frames` | `WAF_WEBSOCKET_TEXT_FRAMES` | `true` | Inspect text frames |
@@ -176,6 +176,19 @@ and, from Zentinel releases that include zentinelproxy/zentinel#603, with a
 The boolean options are switches: `--block-mode` cannot take a value, so
 `--block-mode false` is rejected. To turn one off, set the environment
 variable, e.g. `WAF_BLOCK_MODE=false`.
+
+### Bodies over the limit
+
+Without `streaming`, the agent holds a body until its last chunk and inspects
+it then. When a chunk takes it over `max-body-size`, the part held so far and
+that chunk are let through without inspection. If more chunks follow
+(`request-body-mode "stream"` on the proxy side), they are held and inspected
+on their own, so an attack in them is still blocked.
+
+Such a request carries the audit tag `body-too-large` and the reason code
+`BODY_TOO_LARGE`, and the agent logs one line for it at `info`, so the audit log
+shows whether the limit is too low for a route. Response bodies are treated
+the same way.
 
 ### The `config { }` block
 

@@ -71,6 +71,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Default)]
 struct BodyAccumulator {
     data: Vec<u8>,
+    /// Whether the body went over `max-body-size`. The part held by then was
+    /// dropped without inspection; what follows is held and inspected on its
+    /// own.
+    over_limit: bool,
+}
+
+/// Audit tag and reason code of a body that went over `max-body-size`, and so
+/// was not inspected as a whole.
+const BODY_TOO_LARGE_TAG: &str = "body-too-large";
+const BODY_TOO_LARGE_REASON: &str = "BODY_TOO_LARGE";
+
+/// Mark `response` as the answer for a body that went over `max-body-size`,
+/// next to whatever else its audit metadata says. The decision is unchanged.
+/// `location` is `body` or `response_body`.
+fn tag_body_too_large(mut response: AgentResponse, location: &str) -> AgentResponse {
+    for tag in ["waf", location, BODY_TOO_LARGE_TAG] {
+        if !response.audit.tags.iter().any(|t| t == tag) {
+            response.audit.tags.push(tag.to_string());
+        }
+    }
+    response
+        .audit
+        .reason_codes
+        .push(BODY_TOO_LARGE_REASON.to_string());
+    response
 }
 
 /// Body inspection state - either buffered or streaming
@@ -858,15 +883,25 @@ impl AgentHandlerV2 for WafAgent {
             BodyInspectionState::Buffered(accumulator) => {
                 // Check size limit before accumulating
                 if accumulator.data.len() + chunk.len() > engine.config.max_body_size {
-                    debug!(
-                        correlation_id = %event.correlation_id,
-                        current_size = accumulator.data.len(),
-                        chunk_size = chunk.len(),
-                        max_size = engine.config.max_body_size,
-                        "Body exceeds max size, skipping inspection"
-                    );
-                    pending.remove(&event.correlation_id);
-                    return AgentResponse::default_allow();
+                    // One line per body, however often the rest goes over
+                    if !accumulator.over_limit {
+                        info!(
+                            correlation_id = %event.correlation_id,
+                            current_size = accumulator.data.len(),
+                            chunk_size = chunk.len(),
+                            max_size = engine.config.max_body_size,
+                            "Request body exceeds max-body-size, not inspected as a whole"
+                        );
+                    }
+                    if event.is_last {
+                        pending.remove(&event.correlation_id);
+                    } else {
+                        *accumulator = BodyAccumulator {
+                            data: Vec::new(),
+                            over_limit: true,
+                        };
+                    }
+                    return tag_body_too_large(AgentResponse::default_allow(), "body");
                 }
 
                 accumulator.data.extend(chunk);
@@ -893,14 +928,23 @@ impl AgentHandlerV2 for WafAgent {
                                 .credential_on_body(&engine, &event.correlation_id, &body_data.data)
                                 .await
                             {
-                                return response;
+                                return if body_data.over_limit {
+                                    tag_body_too_large(response, "body")
+                                } else {
+                                    response
+                                };
                             }
                         }
-                        return self.build_response(
+                        let response = self.build_response(
                             decision,
                             &detections,
                             vec!["waf".to_string(), "body".to_string()],
                         );
+                        return if body_data.over_limit {
+                            tag_body_too_large(response, "body")
+                        } else {
+                            response
+                        };
                     }
                 }
 
@@ -1021,15 +1065,24 @@ impl AgentHandlerV2 for WafAgent {
 
         // Check size limit before accumulating
         if accumulator.data.len() + chunk.len() > engine.config.max_body_size {
-            debug!(
-                correlation_id = %event.correlation_id,
-                current_size = accumulator.data.len(),
-                chunk_size = chunk.len(),
-                max_size = engine.config.max_body_size,
-                "Response body exceeds max size, skipping inspection"
-            );
-            pending.remove(&event.correlation_id);
-            return AgentResponse::default_allow();
+            if !accumulator.over_limit {
+                info!(
+                    correlation_id = %event.correlation_id,
+                    current_size = accumulator.data.len(),
+                    chunk_size = chunk.len(),
+                    max_size = engine.config.max_body_size,
+                    "Response body exceeds max-body-size, not inspected as a whole"
+                );
+            }
+            if event.is_last {
+                pending.remove(&event.correlation_id);
+            } else {
+                *accumulator = BodyAccumulator {
+                    data: Vec::new(),
+                    over_limit: true,
+                };
+            }
+            return tag_body_too_large(AgentResponse::default_allow(), "response_body");
         }
 
         accumulator.data.extend(chunk);
@@ -1078,7 +1131,7 @@ impl AgentHandlerV2 for WafAgent {
                     "WAF detection in response (logged)"
                 );
 
-                return AgentResponse::default_allow()
+                let response = AgentResponse::default_allow()
                     .add_response_header(HeaderOp::Set {
                         name: "X-WAF-Response-Detected".to_string(),
                         value: rule_ids.join(","),
@@ -1092,6 +1145,15 @@ impl AgentHandlerV2 for WafAgent {
                         rule_ids,
                         ..Default::default()
                     });
+                return if body_data.over_limit {
+                    tag_body_too_large(response, "response_body")
+                } else {
+                    response
+                };
+            }
+
+            if body_data.over_limit {
+                return tag_body_too_large(AgentResponse::default_allow(), "response_body");
             }
         }
 
@@ -1865,6 +1927,128 @@ mod tests {
             .on_request_body_chunk(request_chunk("again", true, "name=alice"))
             .await;
         assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    // ---- Bodies over max-body-size ----
+
+    fn agent_with_max_body_size(max_body_size: usize) -> WafAgent {
+        WafAgent::new(WafConfig {
+            max_body_size,
+            response_inspection_enabled: true,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn is_tagged_too_large(response: &AgentResponse) -> bool {
+        let tagged = response.audit.tags.iter().any(|t| t == "body-too-large");
+        let reasons = response
+            .audit
+            .reason_codes
+            .iter()
+            .filter(|r| *r == "BODY_TOO_LARGE")
+            .count();
+        assert_eq!(reasons, usize::from(tagged), "{:?}", response.audit);
+        tagged
+    }
+
+    const SQLI: &str = "id=1' OR '1'='1' UNION SELECT password FROM users--";
+
+    #[tokio::test]
+    async fn body_over_the_limit_in_one_chunk_is_allowed_and_tagged() {
+        let agent = agent_with_max_body_size(100);
+        let large = "x".repeat(101);
+
+        let response = agent
+            .on_request_body_chunk(request_chunk("one", true, &large))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert!(is_tagged_too_large(&response));
+        assert_eq!(response.audit.tags, vec!["waf", "body", "body-too-large"]);
+
+        let response = agent
+            .on_response_body_chunk(response_chunk("one", true, &large))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert!(is_tagged_too_large(&response));
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    #[tokio::test]
+    async fn body_of_exactly_the_limit_is_inspected_and_not_tagged() {
+        let agent = agent_with_max_body_size(SQLI.len());
+        let response = agent
+            .on_request_body_chunk(request_chunk("exact", true, SQLI))
+            .await;
+        assert!(matches!(response.decision, Decision::Block { .. }));
+        assert!(!is_tagged_too_large(&response));
+    }
+
+    /// The chunk that goes over the limit and the last one are tagged, so the
+    /// request says so whether or not its last chunk arrives.
+    #[tokio::test]
+    async fn chunked_body_over_the_limit_stays_marked_to_its_end() {
+        let agent = agent_with_max_body_size(100);
+        let part = "x".repeat(60);
+
+        for (is_last, tagged) in [(false, false), (false, true), (false, false), (true, true)] {
+            let response = agent
+                .on_request_body_chunk(request_chunk("chunked", is_last, &part))
+                .await;
+            assert!(matches!(response.decision, Decision::Allow));
+            assert_eq!(is_tagged_too_large(&response), tagged);
+        }
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+
+        // The mark ends with the request.
+        let response = agent
+            .on_request_body_chunk(request_chunk("chunked", true, "a=b"))
+            .await;
+        assert!(!is_tagged_too_large(&response));
+    }
+
+    /// The part after the limit is inspected as before: a body does not
+    /// escape a rule because it is marked.
+    #[tokio::test]
+    async fn rest_of_a_body_over_the_limit_is_still_inspected() {
+        let agent = agent_with_max_body_size(100);
+        let large = "x".repeat(101);
+
+        agent
+            .on_request_body_chunk(request_chunk("tail", false, &large))
+            .await;
+        let response = agent
+            .on_request_body_chunk(request_chunk("tail", true, SQLI))
+            .await;
+        assert!(matches!(response.decision, Decision::Block { .. }));
+        assert!(is_tagged_too_large(&response));
+        assert!(response.audit.tags.iter().any(|t| t == "blocked"));
+
+        agent
+            .on_response_body_chunk(response_chunk("tail", false, &large))
+            .await;
+        let response = agent
+            .on_response_body_chunk(response_chunk(
+                "tail",
+                true,
+                "<script>alert('reflected')</script>",
+            ))
+            .await;
+        assert!(is_tagged_too_large(&response));
+        assert!(response.audit.tags.iter().any(|t| t == "detected"));
+        assert_eq!(held(&agent).await, NOTHING_HELD);
+    }
+
+    /// A request cut off after its body went over leaves nothing behind.
+    #[tokio::test]
+    async fn mark_of_a_body_cut_off_is_released_on_complete() {
+        let agent = agent_with_max_body_size(100);
+        agent
+            .on_request_body_chunk(request_chunk("cut", false, &"x".repeat(101)))
+            .await;
+        assert_eq!(held(&agent).await.request_bodies, 1);
+        agent.on_request_complete(complete_event("cut")).await;
         assert_eq!(held(&agent).await, NOTHING_HELD);
     }
 }
