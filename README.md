@@ -1,8 +1,8 @@
 <p align="center">
   <a href="https://zentinelproxy.io">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/banner/zentinel-agent-waf-banner-on-dark.svg">
-      <img alt="Zentinel WAF agent" src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/banner/zentinel-agent-waf-banner-on-light.svg" height="64">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-agent-waf-dark.webp">
+      <img alt="Zentinel WAF agent: Scores each request, blocks the attacks." src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-agent-waf-light.webp">
     </picture>
   </a>
 </p>
